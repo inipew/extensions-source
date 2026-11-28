@@ -3,7 +3,7 @@ name: Sync upstream and preserve fork commits
 on:
   schedule:
     # 02:00 WIB (UTC+7) on alternating UTC calendar days.
-    # GitHub cron day-of-month boundaries are not a strict 48-hour interval.
+    # GitHub cron is calendar-based, not an exact rolling 48-hour timer.
     - cron: "0 19 */2 * *"
   workflow_dispatch:
 
@@ -18,100 +18,186 @@ concurrency:
 jobs:
   sync:
     name: Reset to upstream and replay preserved commits
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
-      PRESERVE_BASE: b5e8aba2831637e7af51e138352aa2716d11ee40
+      # The preservation branch was rebased/reconstructed on this upstream
+      # snapshot. Do not use the old fork-only commit b5e8aba as the base:
+      # that object is not part of the current sync-preserve ancestry.
+      PRESERVE_BASE: e8c7f53b7994da527c78d54f36bcc7c6d7c4f9bf
     steps:
       - name: Checkout fork main with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: true
 
-      - name: Fetch upstream and preservation branch
+      - name: Fetch refs and validate preservation history
         id: refs
         shell: bash
         run: |
           set -Eeuo pipefail
 
+          fetch_retry() {
+            local attempt=1
+            local max_attempts=3
+            until "$@"; do
+              if (( attempt >= max_attempts )); then
+                echo "::error::Git fetch failed after ${max_attempts} attempts."
+                return 1
+              fi
+              echo "::warning::Git fetch attempt ${attempt} failed; retrying."
+              sleep "$((attempt * 5))"
+              attempt=$((attempt + 1))
+            done
+          }
+
           git remote add upstream https://github.com/keiyoushi/extensions-source.git
-          git fetch --no-tags origin \
+          fetch_retry git fetch --no-tags --prune origin \
             +refs/heads/main:refs/remotes/origin/main \
             +refs/heads/sync-preserve:refs/remotes/origin/sync-preserve
-          git fetch --no-tags upstream \
+          fetch_retry git fetch --no-tags --prune upstream \
             +refs/heads/main:refs/remotes/upstream/main
 
           origin_sha="$(git rev-parse refs/remotes/origin/main)"
           upstream_sha="$(git rev-parse refs/remotes/upstream/main)"
           preserve_head="$(git rev-parse refs/remotes/origin/sync-preserve)"
 
+          # Fail closed if any expected ref/object is missing or rewritten.
           git cat-file -e "${PRESERVE_BASE}^{commit}"
           git cat-file -e "${preserve_head}^{commit}"
-          git merge-base --is-ancestor "$PRESERVE_BASE" "$preserve_head"
+          git cat-file -e "${upstream_sha}^{commit}"
+          git merge-base --is-ancestor "$PRESERVE_BASE" "$preserve_head" || {
+            echo "::error::Preservation base is not an ancestor of sync-preserve."
+            exit 1
+          }
+          git merge-base --is-ancestor "$PRESERVE_BASE" "$upstream_sha" || {
+            echo "::error::Upstream history no longer contains the configured preservation base; manual review is required."
+            exit 1
+          }
           git cat-file -e "$preserve_head:.github/workflows/upstream-sync.yml"
+
+          commit_count="$(git rev-list --count "${PRESERVE_BASE}..${preserve_head}")"
+          if [[ "$commit_count" -eq 0 ]]; then
+            echo "::error::Preservation range is empty; refusing to reset main."
+            exit 1
+          fi
 
           {
             echo "origin_sha=$origin_sha"
             echo "upstream_sha=$upstream_sha"
             echo "preserve_head=$preserve_head"
+            echo "commit_count=$commit_count"
           } >> "$GITHUB_OUTPUT"
 
           echo "Fork main before sync: $origin_sha"
           echo "Upstream main: $upstream_sha"
           echo "Preservation branch head: $preserve_head"
+          echo "Preserved commits to replay: $commit_count"
 
-      - name: Reset to upstream and cherry-pick preserved history
+      - name: Replay preserved commits onto upstream
+        id: replay
         env:
           PRESERVE_HEAD: ${{ steps.refs.outputs.preserve_head }}
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          range="${PRESERVE_BASE}^..${PRESERVE_HEAD}"
-          mapfile -t commits < <(git rev-list --reverse --topo-order "$range")
+          range="${PRESERVE_BASE}..${PRESERVE_HEAD}"
+          mapfile -t commits < <(git rev-list --reverse --first-parent "$range")
 
-          if [ "${#commits[@]}" -eq 0 ]; then
+          if [[ "${#commits[@]}" -eq 0 ]]; then
             echo "::error::Preserved commit range is empty."
             exit 1
           fi
 
-          # This workflow intentionally replays a linear commit series only.
+          # Require a strictly linear history. This avoids silently dropping
+          # side branches or replaying merge commits with ambiguous semantics.
+          expected_parent="$PRESERVE_BASE"
           for commit in "${commits[@]}"; do
-            parent_count="$(git rev-list --parents -n 1 "$commit" | awk '{ print NF - 1 }')"
-            if [ "$parent_count" -ne 1 ]; then
+            read -r -a commit_line <<< "$(git rev-list --parents -n 1 "$commit")"
+            if [[ "${#commit_line[@]}" -ne 2 ]]; then
               echo "::error::Preserved commit $commit is not a single-parent commit."
               exit 1
             fi
+            if [[ "${commit_line[1]}" != "$expected_parent" ]]; then
+              echo "::error::Preserved history is not linear at $commit."
+              exit 1
+            fi
+            expected_parent="$commit"
           done
-
-          echo "Commits to replay: ${#commits[@]}"
-          printf '  %s\n' "${commits[@]}"
+          if [[ "$expected_parent" != "$PRESERVE_HEAD" ]]; then
+            echo "::error::First-parent replay did not reach preservation HEAD."
+            exit 1
+          fi
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch --detach refs/remotes/upstream/main
 
+          skipped=0
           for commit in "${commits[@]}"; do
             echo "Cherry-picking $commit"
-            if ! git -c core.editor=true cherry-pick "$commit"; then
-              git cherry-pick --abort || true
-              echo "::error::Cherry-pick failed; main will not be pushed."
-              exit 1
+            if git -c core.editor=true cherry-pick "$commit"; then
+              continue
             fi
+
+            # An already-upstream change is harmless; conflicts or any
+            # non-empty failed state are not. Never push a partial replay.
+            if [[ -z "$(git diff --name-only --diff-filter=U)" ]] &&
+               git diff --quiet &&
+               git diff --cached --quiet; then
+              git cherry-pick --skip
+              skipped=$((skipped + 1))
+              echo "::notice::Skipped already-applied/empty commit $commit."
+              continue
+            fi
+
+            git cherry-pick --abort || true
+            echo "::error::Cherry-pick failed with conflicts; fork main was not changed."
+            exit 1
           done
 
-      - name: Push with force-with-lease
+          echo "skipped=$skipped" >> "$GITHUB_OUTPUT"
+          echo "Replay completed. Empty/already-applied commits skipped: $skipped"
+
+      - name: Revalidate upstream and push with lease
+        id: push
         env:
           EXPECTED_ORIGIN_SHA: ${{ steps.refs.outputs.origin_sha }}
+          EXPECTED_UPSTREAM_SHA: ${{ steps.refs.outputs.upstream_sha }}
         shell: bash
         run: |
           set -Eeuo pipefail
+
+          # Do not publish a replay based on a stale upstream snapshot.
+          git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main
+          latest_upstream="$(git rev-parse refs/remotes/upstream/main)"
+          if [[ "$latest_upstream" != "$EXPECTED_UPSTREAM_SHA" ]]; then
+            echo "::error::Upstream main advanced during this run; refusing to push stale replay."
+            exit 1
+          fi
+
+          result_sha="$(git rev-parse HEAD)"
+          if [[ "$result_sha" == "$EXPECTED_ORIGIN_SHA" ]]; then
+            echo "Fork main already matches the replay result; no push is needed."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           git push \
             --force-with-lease="refs/heads/main:$EXPECTED_ORIGIN_SHA" \
             origin HEAD:refs/heads/main
 
-      - name: Trigger CI build and publish
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "Published synchronized main: $result_sha"
+
+      - name: Trigger full CI build and publish
+        if: steps.push.outputs.pushed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run build_push.yml --ref main --field full_rebuild=true
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          gh workflow run build_push.yml --ref main --field full_rebuild=true
