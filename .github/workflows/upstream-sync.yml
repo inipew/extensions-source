@@ -211,4 +211,6 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          gh workflow run build_push.yml --ref main --field full_rebuild=true
+          # The checkout also has an upstream remote. Pin the target explicitly
+          # so gh cannot resolve the workflow in keiyoushi/extensions-source.
+          gh workflow run build_push.yml --repo inipew/extensions-source --ref main --field full_rebuild=true
