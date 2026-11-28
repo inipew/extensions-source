@@ -67,7 +67,7 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          range="${PRESERVE_BASE}^${PRESERVE_HEAD:+..${PRESERVE_HEAD}}"
+          range="${PRESERVE_BASE}^..${PRESERVE_HEAD}"
           mapfile -t commits < <(git rev-list --reverse --topo-order "$range")
 
           if [ "${#commits[@]}" -eq 0 ]; then
@@ -87,6 +87,8 @@ jobs:
           echo "Commits to replay: ${#commits[@]}"
           printf '  %s\n' "${commits[@]}"
 
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch --detach refs/remotes/upstream/main
 
           for commit in "${commits[@]}"; do
