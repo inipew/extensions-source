@@ -1,0 +1,109 @@
+name: Sync upstream and preserve fork commits
+
+on:
+  schedule:
+    # 02:00 WIB (UTC+7) on alternating UTC calendar days.
+    # GitHub cron day-of-month boundaries are not a strict 48-hour interval.
+    - cron: "0 19 */2 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Reset to upstream and replay preserved commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PRESERVE_BASE: b5e8aba2831637e7af51e138352aa2716d11ee40
+    steps:
+      - name: Checkout fork main with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch upstream and preservation branch
+        id: refs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          git remote add upstream https://github.com/keiyoushi/extensions-source.git
+          git fetch --no-tags origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/sync-preserve:refs/remotes/origin/sync-preserve
+          git fetch --no-tags upstream \
+            +refs/heads/main:refs/remotes/upstream/main
+
+          origin_sha="$(git rev-parse refs/remotes/origin/main)"
+          upstream_sha="$(git rev-parse refs/remotes/upstream/main)"
+          preserve_head="$(git rev-parse refs/remotes/origin/sync-preserve)"
+
+          git cat-file -e "${PRESERVE_BASE}^{commit}"
+          git cat-file -e "${preserve_head}^{commit}"
+          git merge-base --is-ancestor "$PRESERVE_BASE" "$preserve_head"
+          git cat-file -e "$preserve_head:.github/workflows/upstream-sync.yml"
+
+          {
+            echo "origin_sha=$origin_sha"
+            echo "upstream_sha=$upstream_sha"
+            echo "preserve_head=$preserve_head"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Fork main before sync: $origin_sha"
+          echo "Upstream main: $upstream_sha"
+          echo "Preservation branch head: $preserve_head"
+
+      - name: Reset to upstream and cherry-pick preserved history
+        env:
+          PRESERVE_HEAD: ${{ steps.refs.outputs.preserve_head }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          range="${PRESERVE_BASE}^${PRESERVE_HEAD:+..${PRESERVE_HEAD}}"
+          mapfile -t commits < <(git rev-list --reverse --topo-order "$range")
+
+          if [ "${#commits[@]}" -eq 0 ]; then
+            echo "::error::Preserved commit range is empty."
+            exit 1
+          fi
+
+          # This workflow intentionally replays a linear commit series only.
+          for commit in "${commits[@]}"; do
+            parent_count="$(git rev-list --parents -n 1 "$commit" | awk '{ print NF - 1 }')"
+            if [ "$parent_count" -ne 1 ]; then
+              echo "::error::Preserved commit $commit is not a single-parent commit."
+              exit 1
+            fi
+          done
+
+          echo "Commits to replay: ${#commits[@]}"
+          printf '  %s\n' "${commits[@]}"
+
+          git switch --detach refs/remotes/upstream/main
+
+          for commit in "${commits[@]}"; do
+            echo "Cherry-picking $commit"
+            if ! git -c core.editor=true cherry-pick "$commit"; then
+              git cherry-pick --abort || true
+              echo "::error::Cherry-pick failed; main will not be pushed."
+              exit 1
+            fi
+          done
+
+      - name: Push with force-with-lease
+        env:
+          EXPECTED_ORIGIN_SHA: ${{ steps.refs.outputs.origin_sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git push \
+            --force-with-lease="refs/heads/main:$EXPECTED_ORIGIN_SHA" \
+            origin HEAD:refs/heads/main
