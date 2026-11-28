@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: upstream-sync-main
@@ -109,3 +110,8 @@ jobs:
           git push \
             --force-with-lease="refs/heads/main:$EXPECTED_ORIGIN_SHA" \
             origin HEAD:refs/heads/main
+
+      - name: Trigger CI build and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build_push.yml --ref main --field full_rebuild=true
