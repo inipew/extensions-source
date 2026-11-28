@@ -83,6 +83,10 @@ jobs:
             echo "::error::Preservation range is empty; refusing to reset main."
             exit 1
           fi
+          if [[ "$commit_count" -gt 100 ]]; then
+            echo "::error::Preservation range has $commit_count commits (limit: 100); manual review is required."
+            exit 1
+          fi
 
           {
             echo "origin_sha=$origin_sha"
@@ -145,7 +149,8 @@ jobs:
 
             # An already-upstream change is harmless; conflicts or any
             # non-empty failed state are not. Never push a partial replay.
-            if [[ -z "$(git diff --name-only --diff-filter=U)" ]] &&
+            if [[ -f .git/CHERRY_PICK_HEAD ]] &&
+               [[ -z "$(git diff --name-only --diff-filter=U)" ]] &&
                git diff --quiet &&
                git diff --cached --quiet; then
               git cherry-pick --skip
@@ -171,11 +176,17 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          # Do not publish a replay based on a stale upstream snapshot.
+          # Do not publish a replay based on stale upstream or preservation refs.
           git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main
+          git fetch --no-tags origin +refs/heads/sync-preserve:refs/remotes/origin/sync-preserve
           latest_upstream="$(git rev-parse refs/remotes/upstream/main)"
+          latest_preserve="$(git rev-parse refs/remotes/origin/sync-preserve)"
           if [[ "$latest_upstream" != "$EXPECTED_UPSTREAM_SHA" ]]; then
             echo "::error::Upstream main advanced during this run; refusing to push stale replay."
+            exit 1
+          fi
+          if [[ "$latest_preserve" != "${{ steps.refs.outputs.preserve_head }}" ]]; then
+            echo "::error::sync-preserve changed during this run; refusing to omit newly preserved commits."
             exit 1
           fi
 
